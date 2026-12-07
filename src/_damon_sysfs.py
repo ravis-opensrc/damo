@@ -4,6 +4,7 @@
 Contains core functions for DAMON sysfs control.
 """
 
+import collections
 import os
 import time
 
@@ -607,6 +608,15 @@ def write_probe_prep_dir(dir_path, prep):
             os.path.join(dir_path, 'prep_action'), prep.prep_action)
     if err is not None:
         return err
+    if prep.perf_event is None:
+        return None
+    # Write every normalized attribute so reused prep dirs keep no stale values
+    for name, value in prep.perf_event.items():
+        if isinstance(value, bool):
+            value = 'Y' if value else 'N'
+        err = _damo_fs.write_file(os.path.join(dir_path, name), '%s' % value)
+        if err is not None:
+            return err
     return None
 
 def write_probe_preps_dir(dir_path, preps):
@@ -1152,7 +1162,15 @@ def files_content_to_target(files_content):
 def files_content_to_probe_preps(files_content):
     preps = []
     for kv in number_sorted_dirs(files_content):
-        preps.append(_damon.DamonPrep(prep_action=kv['prep_action'].strip()))
+        prep_action = kv['prep_action'].strip()
+        perf_event = None
+        if prep_action == _damon.prep_action_perf_event:
+            perf_event = collections.OrderedDict()
+            for name in _damon.perf_event_prep_attrs:
+                if name in kv:
+                    perf_event[name] = kv[name].strip()
+        preps.append(_damon.DamonPrep(prep_action=prep_action,
+                                      perf_event=perf_event))
     return preps
 
 def files_content_to_damon_filter(files_content):

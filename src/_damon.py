@@ -17,38 +17,126 @@ import _damon_report
 # Core data structures
 
 prep_action_set_pgidle = 'set_pgidle'
+prep_action_perf_event = 'perf_event'
 
 prep_actions = [
         prep_action_set_pgidle,
+        prep_action_perf_event,
         ]
+
+# perf_event_attr fields a perf_event prep takes, as named by the DAMON sysfs
+# files under its prep directory: (is_bool, max_int_value).
+perf_event_prep_attrs = collections.OrderedDict([
+        ('type', (False, 0xffffffff)),
+        ('config', (False, 0xffffffffffffffff)),
+        ('config1', (False, 0xffffffffffffffff)),
+        ('config2', (False, 0xffffffffffffffff)),
+        ('sample_period', (False, 0xffffffffffffffff)),
+        ('sample_freq', (False, 0xffffffffffffffff)),
+        ('wakeup_events', (False, 0xffffffff)),
+        ('precise_ip', (False, 3)),
+        ('sample_phys_addr', (True, None)),
+        ('sample_weight_struct', (True, None)),
+        ('exclude_kernel', (True, None)),
+        ('exclude_hv', (True, None)),
+        ('freq', (True, None)),
+        ('single_instance', (True, None)),
+        ])
+
+_perf_bool_true = ('y', 'yes', '1', 't', 'true', 'on')
+_perf_bool_false = ('n', 'no', '0', 'f', 'false', 'off')
+
+def _parse_perf_prep_bool(name, value):
+    if isinstance(value, bool):
+        return value
+    s = ('%s' % value).strip().lower()
+    if s in _perf_bool_true:
+        return True
+    if s in _perf_bool_false:
+        return False
+    raise Exception('wrong bool value for %s (%s)' % (name, value))
+
+def _parse_perf_prep_int(name, value, max_val):
+    if isinstance(value, bool):
+        raise Exception('wrong int value for %s (%s)' % (name, value))
+    try:
+        parsed = int('%s' % value, 0)
+    except ValueError:
+        raise Exception('wrong int value for %s (%s)' % (name, value))
+    if parsed < 0 or parsed > max_val:
+        raise Exception('%s out of range (%d)' % (name, parsed))
+    return parsed
 
 class DamonPrep:
     prep_action = None
+    perf_event = None   # perf_event_prep_attrs name to value, for perf_event
 
-    def __init__(self, prep_action=prep_action_set_pgidle):
+    def __init__(self, prep_action=prep_action_set_pgidle, perf_event=None):
         if not prep_action in prep_actions:
             raise Exception('wrong prep action (%s)' % prep_action)
 
         self.prep_action = prep_action
+        if prep_action == prep_action_perf_event:
+            self.perf_event = collections.OrderedDict([
+                (name, False if is_bool else 0)
+                for name, (is_bool, _) in perf_event_prep_attrs.items()
+                ])
+            if perf_event is not None:
+                for name, value in perf_event.items():
+                    if not name in perf_event_prep_attrs:
+                        raise Exception(
+                                'unknown perf event attribute (%s)' % name)
+                    is_bool, max_val = perf_event_prep_attrs[name]
+                    if is_bool:
+                        parsed = _parse_perf_prep_bool(name, value)
+                    else:
+                        parsed = _parse_perf_prep_int(name, value, max_val)
+                    self.perf_event[name] = parsed
+            sp = self.perf_event['sample_period']
+            sf = self.perf_event['sample_freq']
+            if sp > 0 and sf > 0:
+                raise Exception(
+                        'sample_period and sample_freq are mutually exclusive')
+            if self.perf_event['freq'] and sp > 0:
+                raise Exception(
+                        'sample_period cannot be set when freq is enabled')
+            if not self.perf_event['freq'] and sf > 0:
+                raise Exception('sample_freq requires freq to be enabled')
+        elif perf_event is not None:
+            raise Exception('perf event attributes for %s prep' % prep_action)
 
     def to_str(self, raw):
-        return self.prep_action
+        if self.perf_event is None:
+            return self.prep_action
+        non_default = [
+            '%s=%s' % (k, ('Y' if v else 'N') if isinstance(v, bool) else v)
+            for k, v in self.perf_event.items()
+            if v
+            ]
+        if not non_default:
+            return self.prep_action
+        return '%s:%s' % (self.prep_action, ','.join(non_default))
 
     def __str__(self):
         return self.to_str(False)
 
     def __eq__(self, other):
         return type(self) == type(other) and \
-                self.prep_action == other.prep_action
+                self.prep_action == other.prep_action and \
+                self.perf_event == other.perf_event
 
     @classmethod
     def from_kvpairs(cls, kv):
-        return DamonPrep(prep_action=kv['prep_action'])
+        return DamonPrep(prep_action=kv['prep_action'],
+                         perf_event=kv.get('perf_event'))
 
     def to_kvpairs(self, raw=False):
-        return collections.OrderedDict([
+        kv = collections.OrderedDict([
             ('prep_action', self.prep_action),
             ])
+        if self.perf_event is not None:
+            kv['perf_event'] = collections.OrderedDict(self.perf_event)
+        return kv
 
 damon_filter_type_anon = 'anon'
 damon_filter_type_memcg = 'memcg'
