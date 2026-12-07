@@ -5,6 +5,7 @@ Command line arguments handling
 """
 
 import argparse
+import collections
 import json
 import os
 import subprocess
@@ -886,11 +887,33 @@ def gen_assign_schemes(ctxs, args):
         scheme_idx += nr
     return None
 
+def probe_prep_for(prep_arg):
+    '''
+    Parse '<prep action>[:<name>=<value>[,<name>=<value>]...]'.  The
+    name=value pairs are perf_event_attr fields of a perf_event prep, for
+    example 'perf_event:type=12,config=0x34,single_instance=Y'.
+    '''
+    prep_action, colon, attrs_arg = prep_arg.partition(':')
+    perf_event = None
+    if colon != '':
+        if attrs_arg == '':
+            raise Exception('empty attributes after colon in %s' % prep_arg)
+        perf_event = collections.OrderedDict()
+        for pair in attrs_arg.split(','):
+            name, sep, value = pair.partition('=')
+            if sep == '':
+                raise Exception('expected <name>=<value> but %s' % pair)
+            key = name.strip()
+            if key in perf_event:
+                raise Exception('duplicate perf event attribute (%s)' % key)
+            perf_event[key] = value.strip()
+    return _damon.DamonPrep(prep_action=prep_action, perf_event=perf_event)
+
 def probe_preps_for(preps_args):
     preps = []
-    for prep_action in preps_args:
+    for prep_arg in preps_args:
         try:
-            prep = _damon.DamonPrep(prep_action=prep_action)
+            prep = probe_prep_for(prep_arg)
         except Exception as e:
             return None, 'prep creation fail (%s)' % e
         preps.append(prep)
@@ -1708,8 +1731,11 @@ def set_monitoring_damos_common_args(parser, hide_help=False):
             help='mark beginning of a new probe options on the command line')
 
     parser.add_argument('--probe_prep', action='append',
-                        metavar='<prep action>',
-                        help='data attribute monitoring probe prep'
+                        metavar='<prep action>[:<name>=<value>,...]',
+                        help=' '.join([
+                            'data attribute monitoring probe prep.',
+                            'perf_event preps take perf_event_attr fields',
+                            'as name=value pairs after a colon.'])
                         if not hide_help else argparse.SUPPRESS)
     parser.add_argument('--nr_probe_preps', type=int, nargs='+',
                         metavar='<integer>',
