@@ -4,12 +4,13 @@ Actuator abstractions for DAMON-based memory-bandwidth interleave control.
 
 Two actuator implementations:
   WeightActuator  -- mutates DamosDest weights on a scheme with >=2 dests.
-  GoalActuator    -- sets node_eligible_mem_bp quota goal target_value on
-                    PULL/PUSH scheme pairs identified by goal.nid.
+  GoalActuator    -- sets per-node quota goal target_value on PULL/PUSH
+                    scheme pairs identified by goal.nid. Metric-agnostic:
+                    the quota-goal metric is passed in (goal_metric=).
 
 detect_actuator() auto-selects based on the live kdamond topology.
 VA and PA modes are mutually exclusive: a config with both >=2 dests and
-node_eligible_mem_bp goals is malformed and raises ValueError.
+a per-node quota goal is malformed and raises ValueError.
 """
 import logging
 import time
@@ -302,7 +303,13 @@ class WeightActuator(Actuator):
 
 
 class GoalActuator(Actuator):
-    """Drives node_eligible_mem_bp quota goals on PULL+PUSH schemes.
+    """Drives a per-node quota goal on PULL+PUSH schemes.
+
+    Agnostic of which quota-goal metric is used; the metric name is
+    passed in as ``goal_metric`` (string, matched against
+    ``goal.metric``). Historically this was
+    ``node_eligible_mem_bp``; the generalized damos_quota_goal
+    tracepoint's ``metric`` field is used for event filtering.
 
     PULL scheme: goal.nid == near_node (DRAM); target_value = ratio * 100.
     PUSH scheme: goal.nid == far_node  (CXL);  target_value = 10000 - ratio * 100.
@@ -311,16 +318,25 @@ class GoalActuator(Actuator):
     not by action name.
     """
 
+    # Default kept for back-compat with existing callers / tests. New
+    # callers should pass goal_metric explicitly.
+    DEFAULT_GOAL_METRIC = 'node_eligible_mem_bp'
+
     def __init__(self, kdamonds, kdamond_idx, ctx_idx,
-                 near_node=0, far_node=1):
+                 near_node=0, far_node=1, goal_metric=None):
         self._kds = kdamonds
         self._ki = kdamond_idx
         self._ci = ctx_idx
         self._near_node = near_node
         self._far_node = far_node
+        self._goal_metric = goal_metric or self.DEFAULT_GOAL_METRIC
         # What the most recent wait observed, one of the CONV_* names.  Read it
         # alongside the boolean when the distinction matters.
         self.outcome = None
+
+    def _goal_matches(self, g):
+        """True if g is a quota goal with the metric we drive."""
+        return hasattr(g, 'metric') and self._goal_metric in str(g.metric)
 
     def _ctx(self):
         return self._kds[self._ki].contexts[self._ci]
@@ -328,7 +344,7 @@ class GoalActuator(Actuator):
     def read_ratio(self):
         for s in self._ctx().schemes:
             for g in s.quotas.goals:
-                if hasattr(g, 'metric') and 'node_eligible_mem_bp' in str(g.metric):
+                if self._goal_matches(g):
                     if hasattr(g, 'nid') and g.nid == self._near_node:
                         return g.target_value // 100
         return 100
@@ -337,7 +353,7 @@ class GoalActuator(Actuator):
         self.outcome = None
         for s in self._ctx().schemes:
             for g in s.quotas.goals:
-                if hasattr(g, 'metric') and 'node_eligible_mem_bp' in str(g.metric):
+                if self._goal_matches(g):
                     if hasattr(g, 'nid'):
                         # The kernel rejects a quota goal with target_value=0
                         # on state=on (and on commit_schemes_quota_goals), so
@@ -368,7 +384,7 @@ class GoalActuator(Actuator):
         total = 0
         for s in self._ctx().schemes:
             for g in s.quotas.goals:
-                if hasattr(g, 'metric') and 'node_eligible_mem_bp' in str(g.metric):
+                if self._goal_matches(g):
                     if hasattr(s, 'stats') and s.stats is not None:
                         total += s.stats.nr_applied
                     break
@@ -378,7 +394,7 @@ class GoalActuator(Actuator):
                   stable_window_ms=3000, ftrace_reader=None,
                   now=time.monotonic, timeout_ms=None,
                   progress_bp=200, stall_windows=4, max_wait_ms=None):
-        """PA-mode convergence via the damos_node_eligible_mem_bp tracepoint.
+        """PA-mode convergence via the damos_quota_goal tracepoint.
 
         Returns True once the wait is over and records which of the three
         outcomes ended it in self.outcome:
@@ -427,10 +443,11 @@ class GoalActuator(Actuator):
 
         own_reader = ftrace_reader is None
         reader = ftrace_reader
+        tracepoint_name = None
         if own_reader:
             reader = _damo_ftrace.FtraceReader()
             try:
-                reader.open('damos_node_eligible_mem_bp')
+                tracepoint_name = reader.open_any()
             except OSError as e:
                 logging.warning(
                     'GoalActuator.converged: tracepoint unavailable (%s); '
@@ -470,6 +487,13 @@ class GoalActuator(Actuator):
                     # A reader with nothing left to give cannot be waited on.
                     self.outcome = CONV_DEADLINE
                     return True
+                # The generalized damos_quota_goal tracepoint fires for every
+                # quota goal of every scheme, so narrow to the metric we drive.
+                # The legacy per-metric tracepoint only ever fires for its
+                # own metric, so the check is a no-op there.
+                m = event.get('metric')
+                if m is not None and self._goal_metric not in str(m):
+                    continue
                 # The PULL goal reports the near node's share; the PUSH goal
                 # reports the far node and is a different quantity.
                 if event.get('nid') != self._near_node:

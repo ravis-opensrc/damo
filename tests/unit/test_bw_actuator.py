@@ -209,6 +209,8 @@ class _RefusedReader:
     """A reader whose tracepoint is not there to open."""
     def open(self, name):
         raise OSError('no such tracepoint: %s' % name)
+    def open_any(self, candidates=None):
+        raise OSError('no quota-goal tracepoint available')
 
 def test_a_missing_tracepoint_is_not_a_convergence():
     """Without the tracepoint there is no signal, and no verdict to record.

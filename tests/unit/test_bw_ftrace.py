@@ -117,6 +117,78 @@ def test_parse_line_missing_fields():
 # FtraceReader with fake filesystem
 # ---------------------------------------------------------------------------
 
+def test_parse_line_extracts_metric_and_memcg_id():
+    """damos_quota_goal format carries metric (string) and memcg_id (int)."""
+    import sys, os
+    sys.path.insert(0, '../../src')
+    import _damo_ftrace
+    r = _damo_ftrace.FtraceReader()
+    line = ('          damo-1234  [003]  1234.567890: damos_quota_goal: '
+            'metric=node_eligible_mem_bp nid=0 target_value=6000 '
+            'current_value=10000 memcg_id=0')
+    event = r._parse_line(line)
+    assert event['metric'] == 'node_eligible_mem_bp', event
+    assert event['nid'] == 0, event
+    assert event['target_value'] == 6000, event
+    assert event['current_value'] == 10000, event
+    assert event['memcg_id'] == 0, event
+
+def _mock_events_tree(root, candidates):
+    """Create <root>/events/damon/<name>/ for each candidate (existence check only).
+
+    open_any() probes <root>/events/damon/<name> as a directory; the actual
+    open() reads a different inside-the-instance path, which is why tests
+    monkey-patch open() to a no-op instead of simulating a full ftrace tree.
+    """
+    for name in candidates:
+        (root / 'events' / 'damon' / name).mkdir(parents=True, exist_ok=True)
+
+def _reader_noop_open(reader):
+    """Patch open() on a reader so open_any() doesn't need a real pipe."""
+    reader._opened = []
+    def fake_open(name):
+        reader._opened.append(name)
+    reader.open = fake_open
+
+def test_open_any_prefers_quota_goal_over_legacy(tmp_path):
+    """open_any() picks damos_quota_goal when both exist."""
+    import sys
+    sys.path.insert(0, '../../src')
+    import _damo_ftrace
+    _mock_events_tree(tmp_path,
+                      ('damos_quota_goal', 'damos_node_eligible_mem_bp'))
+    r = _damo_ftrace.FtraceReader(ftrace_root=str(tmp_path))
+    _reader_noop_open(r)
+    picked = r.open_any()
+    assert picked == 'damos_quota_goal', picked
+    assert r._opened == ['damos_quota_goal'], r._opened
+
+def test_open_any_falls_back_to_legacy(tmp_path):
+    """open_any() falls back to damos_node_eligible_mem_bp when only it exists."""
+    import sys
+    sys.path.insert(0, '../../src')
+    import _damo_ftrace
+    _mock_events_tree(tmp_path, ('damos_node_eligible_mem_bp',))
+    r = _damo_ftrace.FtraceReader(ftrace_root=str(tmp_path))
+    _reader_noop_open(r)
+    picked = r.open_any()
+    assert picked == 'damos_node_eligible_mem_bp', picked
+
+def test_open_any_raises_when_neither_exists(tmp_path):
+    """open_any() raises OSError when neither candidate exists."""
+    import sys
+    sys.path.insert(0, '../../src')
+    import _damo_ftrace
+    (tmp_path / 'events' / 'damon').mkdir(parents=True)
+    r = _damo_ftrace.FtraceReader(ftrace_root=str(tmp_path))
+    _reader_noop_open(r)
+    try:
+        r.open_any()
+    except OSError:
+        pass
+    else:
+        raise AssertionError('expected OSError')
+
 def make_fake_ftrace(tmp_path, tracepoint='damos_node_eligible_mem_bp'):
     """Create a minimal fake ftrace tree under tmp_path."""
     inst_dir = tmp_path / 'instances'

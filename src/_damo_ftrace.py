@@ -4,8 +4,21 @@ Ftrace reader for DAMON tracepoints.
 
 Provides FtraceReader: creates a private ftrace instance, enables a
 tracepoint, and reads events from trace_pipe in a non-blocking fashion.
-Used by GoalActuator.converged() to read damos_node_eligible_mem_bp
-events for PA-mode convergence detection.
+Used by GoalActuator.converged() for PA-mode convergence detection.
+
+Two kernel tracepoints are supported, in preference order:
+
+  1. ``damos_quota_goal`` (generalized, kernel v7.5+): fires once per
+     quota-goal evaluation for EVERY quota-goal type. Carries an extra
+     ``metric`` field distinguishing goals; node metrics also carry
+     ``nid`` and memcg metrics carry ``memcg_id``.
+  2. ``damos_node_eligible_mem_bp`` (specific, legacy): fires only for
+     node_eligible_mem_bp goals. Carries ``nid``, ``target_value``,
+     ``current_value``.
+
+``FtraceReader.open_any()`` picks the first one that exists. The
+parser extracts whichever key=value pairs are present; a caller can
+filter by ``event.get('metric')`` to pick the goals they care about.
 
 The ftrace_root parameter allows unit tests to redirect to a synthetic
 tree without touching /sys/kernel/tracing.
@@ -18,6 +31,29 @@ import time
 
 FTRACE_ROOT = '/sys/kernel/tracing'
 _seq = 0
+
+# Preferred first, legacy second. See module docstring.
+QUOTA_GOAL_TRACEPOINTS = ('damos_quota_goal', 'damos_node_eligible_mem_bp')
+
+# Map the damos_quota_goal `metric` enum emitted as a bare integer by
+# the current kernel (TP_printk "%u") to the sysfs name the caller
+# configured.  Index order matches `enum damos_quota_goal_metric` in
+# include/linux/damon.h and the string table at
+# mm/damon/sysfs-schemes.c:damos_sysfs_qgoal_metric_names[].  A later
+# kernel patch could emit the name directly via __print_symbolic; this
+# table is only read when `metric=<digits>` is seen.
+QUOTA_GOAL_METRIC_NAMES = (
+    'user_input',            # 0 DAMOS_QUOTA_USER_INPUT
+    'some_mem_psi_us',       # 1 DAMOS_QUOTA_SOME_MEM_PSI_US
+    'node_mem_used_bp',      # 2 DAMOS_QUOTA_NODE_MEM_USED_BP
+    'node_mem_free_bp',      # 3 DAMOS_QUOTA_NODE_MEM_FREE_BP
+    'node_memcg_used_bp',    # 4 DAMOS_QUOTA_NODE_MEMCG_USED_BP
+    'node_memcg_free_bp',    # 5 DAMOS_QUOTA_NODE_MEMCG_FREE_BP
+    'active_mem_bp',         # 6 DAMOS_QUOTA_ACTIVE_MEM_BP
+    'inactive_mem_bp',       # 7 DAMOS_QUOTA_INACTIVE_MEM_BP
+    'node_eligible_mem_bp',  # 8 DAMOS_QUOTA_NODE_ELIGIBLE_MEM_BP
+    'hugepage_mem_bp',       # 9 DAMOS_QUOTA_HUGEPAGE_MEM_BP
+)
 
 
 def _next_seq():
@@ -74,6 +110,29 @@ class FtraceReader:
         pipe_path = os.path.join(self._instance_dir, 'trace_pipe')
         self._pipe_fd = os.open(pipe_path, os.O_RDONLY | os.O_NONBLOCK)
 
+    def open_any(self, candidates=QUOTA_GOAL_TRACEPOINTS):
+        """Open the first tracepoint in *candidates* that exists in events/damon/.
+
+        Returns the name actually opened. Raises OSError if none exist.
+        Used to prefer the generalized ``damos_quota_goal`` over the
+        legacy ``damos_node_eligible_mem_bp`` without hard-coding one.
+        """
+        events_dir = os.path.join(self._root, 'events', 'damon')
+        last_err = None
+        for name in candidates:
+            if not os.path.isdir(os.path.join(events_dir, name)):
+                continue
+            try:
+                self.open(name)
+                return name
+            except OSError as e:
+                last_err = e
+                continue
+        raise OSError(
+            'no quota-goal tracepoint available under %s (tried %s)%s' % (
+                events_dir, ', '.join(candidates),
+                ': %s' % last_err if last_err else ''))
+
     def read_event(self):
         """Read one event line from trace_pipe.
 
@@ -111,15 +170,39 @@ class FtraceReader:
     def _parse_line(self, line):
         """Parse a ftrace event line into a dict.
 
-        damos_node_eligible_mem_bp format (kernel tracepoint):
-          ... damos_node_eligible_mem_bp: nid=0 target_value=6000 current_value=10000
+        Two kernel formats are supported:
+
+          damos_node_eligible_mem_bp (legacy):
+            ... damos_node_eligible_mem_bp: nid=0 target_value=6000 current_value=10000
+
+          damos_quota_goal (generalized):
+            ... damos_quota_goal: metric=node_eligible_mem_bp nid=0 \\
+                target_value=6000 current_value=10000 memcg_id=0
+
+        Any key=value pairs present are extracted. Integer fields are
+        parsed as int; ``metric`` is kept as a string so callers can
+        filter (``event.get('metric') == 'node_eligible_mem_bp'``).
         """
         event = {'raw': line}
-        # Extract nid, target_value, current_value
-        for field in ('nid', 'target_value', 'current_value'):
+        for field in ('nid', 'target_value', 'current_value', 'memcg_id'):
             m = re.search(r'\b' + field + r'=(\d+)', line)
             if m:
                 event[field] = int(m.group(1))
+        # metric is emitted by the kernel as a bare integer (TP_printk %u).
+        # Map it to the sysfs name the caller configured. A later kernel
+        # patch may emit the name directly via __print_symbolic, in which
+        # case the value here is a non-digit token and we keep it as-is.
+        m = re.search(r'\bmetric=(\S+)', line)
+        if m:
+            tok = m.group(1)
+            if tok.isdigit():
+                idx = int(tok)
+                if 0 <= idx < len(QUOTA_GOAL_METRIC_NAMES):
+                    event['metric'] = QUOTA_GOAL_METRIC_NAMES[idx]
+                else:
+                    event['metric'] = tok
+            else:
+                event['metric'] = tok
         return event
 
     def close(self):
