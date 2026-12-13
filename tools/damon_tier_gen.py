@@ -34,18 +34,28 @@ except ImportError:
 # Source definitions
 # ---------------------------------------------------------------------------
 
-# ops mode for each source
+# ops mode for each source. pebs_pa is PEBS with sample_phys_addr=1 driving a
+# paddr kdamond, so PA-range work (CXL bring-up, in-kernel BW tuning) that
+# does not have a bound workload PID still gets perf-event hotness. pebs
+# stays vaddr for the pid-targeted case. sw drives a paddr kdamond off the
+# always-present PERF_TYPE_SOFTWARE CPU-clock counter: the sample address
+# is always 0, so the data is degenerate, but the ARM/write path is the
+# same so a VM with no hardware PMU can still exercise the full chain.
 _SOURCE_OPS = {
-    'pebs': 'vaddr',
-    'pte':  'vaddr',
-    'ibs':  'paddr',
+    'pebs':    'vaddr',
+    'pebs_pa': 'paddr',
+    'pte':     'vaddr',
+    'ibs':     'paddr',
+    'sw':      'paddr',
 }
 
 # PMU device name for auto-detect (None = no prep needed)
 _SOURCE_PMU = {
-    'pebs': 'cpu',
-    'ibs':  'ibs_op',
-    'pte':  None,
+    'pebs':    'cpu',
+    'pebs_pa': 'cpu',
+    'ibs':     'ibs_op',
+    'pte':     None,
+    'sw':      None,
 }
 
 # How often the kdamond refreshes its own scheme statistics.  One second is a
@@ -82,11 +92,13 @@ def build_prep(source):
     """Build DamonPrep for a hotness source.  Returns None for 'pte'."""
     if source == 'pte':
         return None
-    if source == 'pebs':
+    if source == 'pebs' or source == 'pebs_pa':
         pmu_type = resolve_pmu_type('cpu')
         if pmu_type is None:
             print('warning: cpu PMU not found; using type=4', file=sys.stderr)
             pmu_type = 4
+        # pebs_pa drives a paddr kdamond, so sample_phys_addr=1 is required
+        # for DAMON to receive a physical address in the sample record.
         return _damon.DamonPrep(
             prep_action='perf_event',
             type=pmu_type,
@@ -94,9 +106,29 @@ def build_prep(source):
             config1=0, config2=0,
             freq=1,
             sample_freq=5003,
-            sample_phys_addr=0,
+            sample_phys_addr=(1 if source == 'pebs_pa' else 0),
             sample_weight_struct=0,
             precise_ip=2,
+            wakeup_events=1,
+            exclude_kernel=0,
+            exclude_hv=0,
+        )
+    if source == 'sw':
+        # PERF_TYPE_SOFTWARE=1, PERF_COUNT_SW_CPU_CLOCK=0. Always present
+        # in any kernel, so VMs without hardware PMU can still exercise
+        # the prep_action=perf_event sysfs write + arm path. The sample
+        # record has no address information (addr field always 0), so
+        # DAMON hotness will not reflect real access patterns -- this
+        # mode is for wiring validation, not for migration decisions.
+        return _damon.DamonPrep(
+            prep_action='perf_event',
+            type=1,
+            config=0, config1=0, config2=0,
+            freq=1,
+            sample_freq=1000,
+            sample_phys_addr=1,
+            sample_weight_struct=0,
+            precise_ip=0,
             wakeup_events=1,
             exclude_kernel=0,
             exclude_hv=0,
@@ -877,7 +909,7 @@ def build_config(hotness_str, near_node=0, far_node=1,
     if pids and ops == 'paddr':
         raise ValueError(
             '--pid is only valid for vaddr sources (pebs, pte); '
-            'paddr sources (ibs) use PA regions, not PIDs')
+            'paddr sources (pebs_pa, ibs) use PA regions, not PIDs')
 
     # One context, one kdamond: the cold scheme rides in the hot context so
     # both directions see the same region list and the same access rates.
@@ -975,8 +1007,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__,
             formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--hotness', required=True,
-                        help='hotness source(s): pebs, ibs, pte '
-                             '(with optional :weight, comma-separated)')
+                        help='hotness source(s): pebs (vaddr), pebs_pa '
+                             '(pebs in paddr), ibs (paddr), pte (vaddr), '
+                             'sw (software CPU-clock, paddr; VM wiring '
+                             'test only) (with optional :weight, '
+                             'comma-separated)')
     parser.add_argument('--pid', type=int, action='append',
                         dest='pids', metavar='PID',
                         help='target PID (repeatable; vaddr sources only)')
