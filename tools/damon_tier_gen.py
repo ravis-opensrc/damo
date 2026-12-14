@@ -88,6 +88,46 @@ def resolve_pmu_type(name):
     return None
 
 
+def resolve_pmu_event_alias(pmu_name, alias):
+    """Return (config, config1) for `pmu_name`'s `alias` event, or None.
+
+    Reads /sys/bus/event_source/devices/<pmu_name>/events/<alias>, which
+    names the raw-encoding bits: ``event=0xcd,umask=0x1,ldlat=3`` on DMR
+    for `cpu/mem-loads/`, ``event=0xd1,umask=0x20`` for a Skylake kernel,
+    etc.  The event code changes with the CPU generation (Panthercove
+    uses LOAD_LATENCY at 0xcd, Skylake uses MEM_LOAD_RETIRED at 0xd1),
+    and sysfs is the authority; hard-coding one value silently stops
+    firing on the other CPUs.
+
+    `config` is the standard event|(umask<<8)|(fields<<16) raw config.
+    `config1` carries the ldlat threshold when the alias names one;
+    PEBS LOAD_LATENCY needs it or the sample rate collapses to zero.
+
+    Returns (config, config1) or None when the alias is not exposed.
+    """
+    path = os.path.join('/sys/bus/event_source/devices',
+                        pmu_name, 'events', alias)
+    try:
+        with open(path) as f:
+            text = f.read().strip()
+    except OSError:
+        return None
+    fields = {}
+    for part in text.split(','):
+        if '=' not in part:
+            continue
+        k, _, v = part.partition('=')
+        try:
+            fields[k.strip()] = int(v, 0)
+        except ValueError:
+            continue
+    event = fields.get('event', 0)
+    umask = fields.get('umask', 0)
+    config = (umask << 8) | event
+    config1 = fields.get('ldlat', 0)
+    return config, config1
+
+
 def build_prep(source):
     """Build DamonPrep for a hotness source.  Returns None for 'pte'."""
     if source == 'pte':
@@ -97,13 +137,28 @@ def build_prep(source):
         if pmu_type is None:
             print('warning: cpu PMU not found; using type=4', file=sys.stderr)
             pmu_type = 4
+        # Read the `mem-loads` alias from sysfs rather than hard-coding
+        # 0x20d1 (Skylake's MEM_LOAD_RETIRED.L3_MISS).  Panthercove (DMR)
+        # exposes the alias as event=0xcd,umask=0x1,ldlat=3 (LOAD_LATENCY),
+        # which is a different raw config and requires config1=ldlat; a
+        # hard-coded 0x20d1 arms a nonexistent event there and produces
+        # zero samples.  Fall back to the Skylake code when the alias is
+        # not exposed, with a warning.
+        cfg = resolve_pmu_event_alias('cpu', 'mem-loads')
+        if cfg is None:
+            print('warning: cpu/mem-loads/ alias not found; '
+                  'falling back to Skylake MEM_LOAD_RETIRED.L3_MISS (0x20d1)',
+                  file=sys.stderr)
+            config, config1 = 0x20d1, 0
+        else:
+            config, config1 = cfg
         # pebs_pa drives a paddr kdamond, so sample_phys_addr=1 is required
         # for DAMON to receive a physical address in the sample record.
         return _damon.DamonPrep(
             prep_action='perf_event',
             type=pmu_type,
-            config=0x20d1,   # MEM_LOAD_RETIRED.L3_MISS
-            config1=0, config2=0,
+            config=config,
+            config1=config1, config2=0,
             freq=1,
             sample_freq=5003,
             sample_phys_addr=(1 if source == 'pebs_pa' else 0),
