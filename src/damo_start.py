@@ -12,6 +12,7 @@ import _damo_sysinfo
 import _damon
 import _damon_args
 import _damon_modules
+import _damon_report
 
 def handle_modules():
     sysinfo = _damo_sysinfo.get_sysinfo_or_panic()
@@ -38,15 +39,22 @@ def main(args):
     _damon.ensure_root_and_initialized(args)
     handle_modules()
 
-    err, kdamonds = _damon_args.turn_damon_on(args)
-    if err:
-        print('could not turn on damon (%s)' % err)
+    producers, err = _damon_args.report_producers_for(args)
+    if err is not None:
+        print('report producers creation fail (%s)' % err)
         exit(1)
 
-    err = _damon_args.update_report_producers_for(args)
-    if err is not None:
-        print('report producers setup fail (%s)' % err)
-        print('kdamonds are started, though')
+    if len(producers) > 0:
+        err = _damon_report.update_producers(producers)
+        if err is not None:
+            print('report producers setup fail (%s)' % err)
+            exit(1)
+
+    err, kdamonds = _damon_args.turn_damon_on(args)
+    if err:
+        if len(producers) > 0:
+            _damon_report.stop_producers()
+        print('could not turn on damon (%s)' % err)
         exit(1)
 
     if args.include_child_tasks is True:

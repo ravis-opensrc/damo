@@ -651,6 +651,13 @@ def write_probe_filter_dir(dir_path, filter):
                                   '%s' % filter.filter_report_type)
         if err is not None:
             return err
+        pid_file = os.path.join(dir_path, 'filter_producer_id')
+        if os.path.isfile(pid_file):
+            pid_val = 0 if filter.filter_producer_id is None else \
+                    filter.filter_producer_id
+            err = _damo_fs.write_file(pid_file, '%d' % pid_val)
+            if err is not None:
+                return err
 
     return None
 
@@ -1195,12 +1202,21 @@ def files_content_to_damon_filter(files_content):
     filter_report_type = files_content.get('filter_report_type')
     if filter_report_type is not None:
         filter_report_type = filter_report_type.strip()
+    filter_producer_id = files_content.get('filter_producer_id')
+    if filter_producer_id is not None:
+        filter_producer_id = int(filter_producer_id.strip())
+        if filter_producer_id == 0:
+            filter_producer_id = None
     return _damon.DamonFilter(
         filter_type=files_content['type'].strip(),
         matching=files_content['matching'].strip(),
         allow=files_content['allow'].strip(), path=path,
         range_min=range_min, range_max=range_max,
-        filter_report_type=filter_report_type)
+        filter_report_type=filter_report_type,
+        filter_producer_id=filter_producer_id)
+
+def read_probe_filter_dir(dir_path):
+    return files_content_to_damon_filter(_damo_fs.read_files(dir_path))
 
 def files_content_to_probe(files_content):
     if 'preps' in files_content:
@@ -1376,7 +1392,44 @@ def get_reports_dir():
         return None
     return os.path.join(get_sysfs_root(), 'kernel/mm/damon/admin/reports')
 
+def write_perf_event_dir(dir_path, perf_event):
+    if not os.path.isdir(dir_path):
+        return 'perf_event directory not found (%s)' % dir_path
+    use_freq = bool(perf_event.freq) if perf_event.freq is not None else None
+    for attr in _damon_report.perf_event_attr_names:
+        val = getattr(perf_event, attr)
+        if val is None:
+            continue
+        # sample_period and sample_freq are mutually exclusive in the kernel
+        if attr == 'sample_period' and use_freq is True:
+            continue
+        if attr == 'sample_freq' and use_freq is False:
+            continue
+        attr_path = os.path.join(dir_path, attr)
+        if not os.path.isfile(attr_path):
+            continue
+        err = _damo_fs.write_file(attr_path, '%d' % int(val))
+        if err is not None:
+            return err
+    return None
+
+def _disarm_producer_dir(dir_path):
+    state_path = os.path.join(dir_path, 'producer_state')
+    if not os.path.isfile(state_path):
+        return None
+    content, err = _damo_fs.read_file(state_path)
+    if err is not None:
+        return None
+    if content.strip() == _damon_report.producer_state_on:
+        return _damo_fs.write_file(state_path, _damon_report.producer_state_off)
+    return None
+
 def write_report_producer_dir(dir_path, producer):
+    # Disarm first if currently armed so report_type and perf_event writes
+    # do not hit -EBUSY.
+    err = _disarm_producer_dir(dir_path)
+    if err is not None:
+        return err
     type_path = os.path.join(dir_path, 'report_type')
     err = _damo_fs.write_file(type_path, producer.report_type)
     if err is not None:
@@ -1390,6 +1443,12 @@ def write_report_producer_dir(dir_path, producer):
         err = _damo_fs.write_file(addr_end_path, '%d' % producer.addr_end)
         if err is not None:
             return err
+    elif producer.report_type == _damon_report.report_type_hw_sample and \
+            producer.perf_event is not None:
+        err = write_perf_event_dir(
+                os.path.join(dir_path, 'perf_event'), producer.perf_event)
+        if err is not None:
+            return err
     if producer.state in [_damon_report.producer_state_on,
                           _damon_report.producer_state_off]:
         state_path = os.path.join(dir_path, 'producer_state')
@@ -1400,15 +1459,40 @@ def write_report_producer_dir(dir_path, producer):
 
 def write_report_producers_dir(dir_path, producers):
     if not os.path.isdir(dir_path):
-        return None
-    err = ensure_nr_file_for(os.path.join(dir_path, 'nr_producers'), producers)
+        if len(producers) == 0:
+            return None
+        return 'report producers directory not found (%s)' % dir_path
+    nr_file = os.path.join(dir_path, 'nr_producers')
+    if os.path.isfile(nr_file):
+        content, err = _damo_fs.read_file(nr_file)
+        if err is None:
+            try:
+                cur_nr = int(content.strip())
+            except ValueError:
+                cur_nr = 0
+            if cur_nr != len(producers):
+                for idx in range(cur_nr):
+                    d_err = _disarm_producer_dir(
+                            os.path.join(dir_path, '%d' % idx))
+                    if d_err is not None:
+                        return d_err
+    err = ensure_nr_file_for(nr_file, producers)
     if err:
         return err
+    armed_idxs = []
     for idx, producer in enumerate(producers):
-        err = write_report_producer_dir(
-                os.path.join(dir_path, '%d' % idx), producer)
+        p_dir = os.path.join(dir_path, '%d' % idx)
+        err = write_report_producer_dir(p_dir, producer)
         if err is not None:
+            for prev_idx in armed_idxs:
+                _damo_fs.write_file(
+                        os.path.join(dir_path, '%d' % prev_idx,
+                                     'producer_state'),
+                        _damon_report.producer_state_off)
             return err
+        if producer.state == _damon_report.producer_state_on:
+            armed_idxs.append(idx)
+    return None
 
 def update_report_producers(producers):
     reports_dir = get_reports_dir()
@@ -1416,6 +1500,64 @@ def update_report_producers(producers):
         return 'sysfs is not mounted'
     producers_dir = os.path.join(reports_dir, 'producers')
     return write_report_producers_dir(producers_dir, producers)
+
+def stop_report_producers():
+    reports_dir = get_reports_dir()
+    if reports_dir is None:
+        return 'sysfs is not mounted'
+    producers_dir = os.path.join(reports_dir, 'producers')
+    if not os.path.isdir(producers_dir):
+        return None
+    nr_file = os.path.join(producers_dir, 'nr_producers')
+    if not os.path.isfile(nr_file):
+        return None
+    content, err = _damo_fs.read_file(nr_file)
+    if err is not None:
+        return err
+    try:
+        nr = int(content.strip())
+    except ValueError:
+        return None
+    first_err = None
+    for idx in range(nr):
+        state_path = os.path.join(producers_dir, '%d' % idx, 'producer_state')
+        if not os.path.isfile(state_path):
+            continue
+        err = _damo_fs.write_file(state_path, _damon_report.producer_state_off)
+        if err is not None and first_err is None:
+            first_err = err
+    return first_err
+
+def arm_report_producers(producers):
+    armed_list = []
+    for producer in producers:
+        if producer.state != _damon_report.producer_state_on:
+            armed_list.append(_damon_report.Producer(
+                state=_damon_report.producer_state_on,
+                report_type=producer.report_type,
+                addr_start=producer.addr_start,
+                addr_end=producer.addr_end,
+                producer_id=producer.producer_id,
+                perf_event=producer.perf_event))
+        else:
+            armed_list.append(producer)
+    err = update_report_producers(armed_list)
+    if err is not None:
+        return None, err
+    reports_dir = get_reports_dir()
+    producers_dir = os.path.join(reports_dir, 'producers')
+    ids = []
+    for idx in range(len(armed_list)):
+        id_path = os.path.join(producers_dir, '%d' % idx, 'producer_id')
+        if os.path.isfile(id_path):
+            content, r_err = _damo_fs.read_file(id_path)
+            if r_err is None:
+                ids.append(int(content.strip()))
+            else:
+                ids.append(None)
+        else:
+            ids.append(None)
+    return ids, None
 
 def submit_report(producer_idx):
     reports_dir = get_reports_dir()
@@ -1430,9 +1572,26 @@ def submit_report(producer_idx):
 def files_content_to_report_producer(files_content):
     state = files_content['producer_state'].strip()
     report_type = files_content['report_type'].strip()
-    addr_start = files_content['addr_start'].strip()
-    addr_end = files_content['addr_start'].strip()
-    return _damon_report.Producer(state, report_type, addr_start, addr_end)
+    producer_id = files_content.get('producer_id')
+    if producer_id is not None:
+        producer_id = int(producer_id.strip())
+    if report_type == _damon_report.report_type_user_report:
+        addr_start = files_content['addr_start'].strip()
+        addr_end = files_content['addr_end'].strip()
+        return _damon_report.Producer(
+                state, report_type, addr_start, addr_end,
+                producer_id=producer_id)
+    perf_event = None
+    pe_content = files_content.get('perf_event')
+    if isinstance(pe_content, dict):
+        pe_kv = {}
+        for attr in _damon_report.perf_event_attr_names:
+            if attr in pe_content:
+                pe_kv[attr] = pe_content[attr].strip()
+        if pe_kv:
+            perf_event = _damon_report.DamonPerfEventAttr.from_kvpairs(pe_kv)
+    return _damon_report.Producer(
+            state, report_type, producer_id=producer_id, perf_event=perf_event)
 
 def files_content_to_report_producers(files_contents):
     return [files_content_to_report_producer(content)

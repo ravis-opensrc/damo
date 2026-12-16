@@ -918,6 +918,8 @@ def probe_filter_for(filter_arg_fields):
     path = None
     range_min = None
     range_max = None
+    filter_report_type = None
+    filter_producer_id = None
     if filter_type == _damon.damon_filter_type_memcg:
         if len(fields) < 1:
             return None, 'memcg path is not given'
@@ -931,11 +933,14 @@ def probe_filter_for(filter_arg_fields):
         if len(fields) < 1:
             return None, 'filter_report_type is not given'
         filter_report_type = fields[0]
+        if len(fields) >= 2:
+            filter_producer_id = int(fields[1], 0)
     try:
         filter = _damon.DamonFilter(
                 filter_type=filter_type, matching=matching, allow=allow,
                 path=path, range_min=range_min, range_max=range_max,
-                filter_report_type=filter_report_type)
+                filter_report_type=filter_report_type,
+                filter_producer_id=filter_producer_id)
     except Exception as e:
         return None, 'filter creation fail (%s)' % e
     return filter, None
@@ -1072,6 +1077,34 @@ def kdamonds_from_yaml_arg(arg):
         kdamonds_kvpairs = yaml.safe_load(kdamonds_str)['kdamonds']
         return [_damon.Kdamond.from_kvpairs(kvp)
                 for kvp in kdamonds_kvpairs], None
+    except Exception as e:
+        return None, e
+
+def report_producers_from_json_arg(arg):
+    try:
+        if os.path.isfile(arg):
+            with open(arg, 'r') as f:
+                content = f.read()
+        else:
+            content = arg
+        data = json.loads(content)
+        if not isinstance(data, dict) or not data.get('report_producers'):
+            return [], None
+        return [_damon_report.Producer.from_kvpairs(kvp)
+                for kvp in data['report_producers']], None
+    except Exception as e:
+        return None, e
+
+def report_producers_from_yaml_arg(arg):
+    try:
+        assert os.path.isfile(arg)
+        with open(arg, 'r') as f:
+            content = f.read()
+        data = yaml.safe_load(content)
+        if not isinstance(data, dict) or not data.get('report_producers'):
+            return [], None
+        return [_damon_report.Producer.from_kvpairs(kvp)
+                for kvp in data['report_producers']], None
     except Exception as e:
         return None, e
 
@@ -1526,6 +1559,18 @@ def report_producers_for(args):
     '''
     nr_producers = sys.argv.count('--report_producer')
     if nr_producers == 0:
+        if getattr(args, 'kdamonds', None):
+            producers, err = report_producers_from_json_arg(args.kdamonds)
+            if err is None:
+                return producers, None
+        deducible = getattr(args, 'deducible_target', None)
+        if deducible:
+            if deducible.endswith('.yaml') and os.path.isfile(deducible):
+                return report_producers_from_yaml_arg(deducible)
+            if os.path.isfile(deducible) or deducible.lstrip().startswith('{'):
+                producers, err = report_producers_from_json_arg(deducible)
+                if err is None:
+                    return producers, None
         return [], None
     report_types, err = ensure_min_len_list(
             args.producer_report_type, nr_producers)
@@ -1534,7 +1579,7 @@ def report_producers_for(args):
     addr_ranges, err = ensure_min_len_list(
             args.producer_addr_range, nr_producers)
     if err is not None:
-        return None, 'wrong --producer_report_type (%s)' % err
+        return None, 'wrong --producer_addr_range (%s)' % err
     states, err = ensure_min_len_list(
             args.producer_state, nr_producers)
     if err is not None:
@@ -1546,14 +1591,21 @@ def report_producers_for(args):
         addr_range = addr_ranges[idx]
         state = states[idx]
 
-        if report_type is _damon_report.report_type_user_report:
+        addr_start = None
+        addr_end = None
+        if report_type == _damon_report.report_type_user_report:
             if addr_range is None:
                 return None, '--producer_addr_range is missed'
+            addr_start = addr_range[0]
+            addr_end = addr_range[1]
+        elif addr_range is not None:
+            addr_start = addr_range[0]
+            addr_end = addr_range[1]
         try:
             producers.append(_damon_report.Producer(
-                state, report_type, addr_range[0], addr_range[1]))
+                state, report_type, addr_start, addr_end))
         except Exception as e:
-            return None, '%d-th report producer creation fail (%s)' % e
+            return None, '%d-th report producer creation fail (%s)' % (idx, e)
     return producers, None
 
 def update_report_producers_for(args):
